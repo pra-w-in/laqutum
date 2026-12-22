@@ -199,7 +199,7 @@ const RouteManager = (function () {
 
         const daysCardsHTML = plan.map(item => {
             const isCompleted = state.completedDays.includes(item.day);
-            const isCurrent = state.currentDay === item.day;
+            const isCurrent = state.currentDay === item.day && !isCompleted;
             const isLocked = item.day > state.currentDay && !isCompleted;
 
             let statusBorder = '#e5eade';
@@ -278,7 +278,7 @@ const RouteManager = (function () {
                     </div>
                 </div>
 
-                <!-- Today's Action Card -->
+                ${completedCount === plan.length ? '<h3>Study plan complete</h3>' : `
                 <div style="background:#ffffff;border:2px solid #426451;border-radius:20px;padding:20px;margin-bottom:26px;box-shadow:none;">
                     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
                         <span style="font-size:0.75rem;padding:3px 10px;border-radius:999px;background:rgba(66, 100, 81, 0.16);color:#426451;font-weight:800;text-transform:uppercase;">
@@ -299,6 +299,7 @@ const RouteManager = (function () {
                     </button>
                 </div>
 
+                `}
                 <!-- Full 14-Day Calendar Schedule -->
                 <div style="font-size:0.85rem;font-weight:700;color:#657169;text-transform:uppercase;letter-spacing:1px;margin-bottom:14px;">
                     Your 14-day plan

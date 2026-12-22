@@ -179,6 +179,12 @@ const PracticeEngine = (function () {
     /**
      * Render an Independent Application Question
      */
+    function endPractice() {
+        clearInterval(timerInterval);
+        timerInterval = null;
+        currentSession = null;
+    }
+
     function renderIndependentQuestion(container, entry, onCompleteCallback) {
         if (!container || !entry) return;
 
@@ -582,6 +588,7 @@ const PracticeEngine = (function () {
 
     return {
         renderIndependentQuestion,
+        endPractice,
         generateHintLadder,
         classifyError,
         BOUNDARY_RULES

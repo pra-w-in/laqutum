@@ -20,12 +20,15 @@ const BattleManager = (() => {
     let myQuestionOrder = [];
     let currentStep = 0;
     let timerInterval = null;
+    let countdownInterval = null;
+    let joinTimeout = null;
     let timeRemaining = 300; // 5 minutes in seconds
     let battleStartTime = null;
     let questionStartTime = null;
     let myResults = [];
     let opponentResults = null;
-    let html5QrScanner = null;
+    let scannerSession = null;
+    let scannerClosing = Promise.resolve();
     let isWaitingForOpponent = false;
 
     // Helper: Select elements
@@ -64,6 +67,7 @@ const BattleManager = (() => {
     function openLobby() {
         cleanup();
         isHost = true;
+        opponent = null;
         roomCode = generateRoomCode();
 
         if (typeof PreviewApp !== 'undefined') {
@@ -204,9 +208,12 @@ const BattleManager = (() => {
         // Copy Room Code Button
         const copyBtn = $('btn-copy-code');
         if (copyBtn) {
-            copyBtn.addEventListener('click', () => {
-                if (navigator.clipboard) {
-                    navigator.clipboard.writeText(roomCode);
+            copyBtn.addEventListener('click', async () => {
+                try {
+                    await navigator.clipboard.writeText(roomCode);
+                } catch {
+                    AppUI.dialog('Room code', roomCode);
+                    return;
                 }
                 const tooltip = $('copied-tooltip');
                 if (tooltip) {
@@ -225,7 +232,7 @@ const BattleManager = (() => {
         // Close Camera Scanner Modal
         const closeScanBtn = $('qr-scanner-close');
         if (closeScanBtn) {
-            closeScanBtn.addEventListener('click', closeCameraScanner);
+            closeScanBtn.onclick = closeCameraScanner;
         }
 
         // Join Room by Code
@@ -271,8 +278,10 @@ const BattleManager = (() => {
             config: { broadcast: { self: false } }
         });
 
+        const hostChannel = channel;
         // Listen for player join
         channel.on('broadcast', { event: 'player_joined' }, (payload) => {
+            if (channel !== hostChannel || opponent) return;
             console.log('[Battle] Opponent joined room:', payload);
             opponent = payload.payload.user;
             onOpponentJoined();
@@ -307,6 +316,10 @@ const BattleManager = (() => {
             return;
         }
 
+        if (!/^LQ-[A-Z2-9]{4}$/.test(targetCode)) {
+            showJoinError('Enter a room code in the form LQ-XXXX.');
+            return;
+        }
         if (targetCode === roomCode && isHost) {
             showJoinError('You cannot join your own room.');
             return;
@@ -323,8 +336,10 @@ const BattleManager = (() => {
 
         const me = getCurrentUser();
 
+        const joinedChannel = channel;
         // Listen for battle start from host
         channel.on('broadcast', { event: 'battle_start' }, (payload) => {
+            if (channel !== joinedChannel) return;
             console.log('[Battle] Received battle start:', payload);
             opponent = payload.payload.host;
             startBattle(payload.payload.questions, payload.payload.orderB, payload.payload.startTime);
@@ -345,28 +360,33 @@ const BattleManager = (() => {
             startBattle(payload.payload.questions, payload.payload.order, payload.payload.startTime);
         });
 
-        channel.subscribe(async (status) => {
-            console.log(`[Battle Challenger] Channel ${channelName} status:`, status);
+        const container = $('battle-content');
+        container.innerHTML = `
+            <div class="battle-connecting-wrap">
+                <h2>Waiting for the host</h2>
+                <p>Looking for the challenge room…</p>
+                <button type="button" class="battle-join-btn" id="cancel-room-join">Cancel</button>
+            </div>`;
+        $('cancel-room-join').onclick = openLobby;
+        function joinFailed() {
+            if (channel !== joinedChannel || !joinTimeout) return;
+            openLobby();
+            showJoinError('Room unavailable. Check the code and ask the host to open Challenge.');
+        }
+        joinTimeout = setTimeout(joinFailed, 15000);
+        joinedChannel.subscribe(async status => {
+            if (channel !== joinedChannel || !joinTimeout) return;
             if (status === 'SUBSCRIBED') {
-                // Send join notification to host
-                await channel.send({
-                    type: 'broadcast',
-                    event: 'player_joined',
-                    payload: { user: me }
-                });
-
-                // Show waiting indicator
-                const container = $('battle-content');
-                if (container) {
-                    container.innerHTML = `
-                        <div class="battle-connecting-wrap">
-                            <div class="battle-connecting-icon">⚔️</div>
-                            <h2>Connected to ${roomCode}!</h2>
-                            <p>Preparing questions with host...</p>
-                            <div class="connecting-spinner"></div>
-                        </div>
-                    `;
+                try {
+                    const result = await joinedChannel.send({
+                        type: 'broadcast', event: 'player_joined', payload: { user: me }
+                    });
+                    if (result === 'error' || result === 'timed out') joinFailed();
+                } catch {
+                    joinFailed();
                 }
+            } else if (['CHANNEL_ERROR', 'TIMED_OUT', 'CLOSED'].includes(status)) {
+                joinFailed();
             }
         });
     }
@@ -389,6 +409,7 @@ const BattleManager = (() => {
 
         const startTime = Date.now() + 3500; // 3.5s countdown
 
+        const hostChannel = channel;
         // Broadcast battle_start to challenger
         if (channel) {
             await channel.send({
@@ -403,6 +424,7 @@ const BattleManager = (() => {
             });
         }
 
+        if (!hostChannel || hostChannel !== channel) return;
         // Start countdown on host
         startBattle(questions, orderA, startTime);
     }
@@ -412,8 +434,8 @@ const BattleManager = (() => {
      */
     function selectBattleQuestions(count = 5) {
         let pool = [];
-        if (typeof ContentBank !== 'undefined' && ContentBank.entries) {
-            pool = ContentBank.entries.filter(e => e.type === 'question' && e.options && e.options.length >= 4);
+        if (typeof ContentBank !== 'undefined' && ContentBank.isLoaded()) {
+            pool = ContentBank.getLivePatterns().flatMap(pattern => ContentBank.getQuestions(pattern)).filter(q => q.options.length >= 4);
         }
 
         // If pool is empty, provide 5 high-quality standard aptitude questions
@@ -472,6 +494,10 @@ const BattleManager = (() => {
      * Start the 1vs1 Battle Arena
      */
     function startBattle(questions, myOrder, startTime) {
+        clearTimeout(joinTimeout);
+        joinTimeout = null;
+        clearInterval(countdownInterval);
+        clearInterval(timerInterval);
         battleQuestions = questions;
         myQuestionOrder = myOrder;
         currentStep = 0;
@@ -504,9 +530,9 @@ const BattleManager = (() => {
         `;
 
         // 3-second animated countdown
-        let count = 3;
-        const countInt = setInterval(() => {
-            count--;
+        battleStartTime = startTime;
+        countdownInterval = setInterval(() => {
+            const count = Math.ceil((battleStartTime - Date.now()) / 1000);
             const numEl = $('countdown-num');
             if (numEl) {
                 if (count > 0) {
@@ -514,15 +540,13 @@ const BattleManager = (() => {
                     numEl.style.animation = 'none';
                     numEl.offsetHeight; // trigger reflow
                     numEl.style.animation = 'pulsePop 0.8s ease';
-                } else if (count === 0) {
-                    numEl.textContent = 'START!';
-                    numEl.style.color = '#34714e';
+
                 } else {
-                    clearInterval(countInt);
+                    clearInterval(countdownInterval);
                     launchBattleUI();
                 }
             } else {
-                clearInterval(countInt);
+                clearInterval(countdownInterval);
             }
         }, 1000);
     }
@@ -531,7 +555,6 @@ const BattleManager = (() => {
      * Launch Active Battle Interface
      */
     function launchBattleUI() {
-        battleStartTime = Date.now();
         renderQuestionStep();
         startTimer();
     }
@@ -543,7 +566,7 @@ const BattleManager = (() => {
         if (timerInterval) clearInterval(timerInterval);
 
         timerInterval = setInterval(() => {
-            timeRemaining--;
+            timeRemaining = Math.max(0, 300 - Math.floor((Date.now() - battleStartTime) / 1000));
             updateTimerDisplay();
 
             if (timeRemaining <= 0) {
@@ -711,9 +734,11 @@ const BattleManager = (() => {
      * Player Finished All Questions
      */
     async function onPlayerFinishedAll() {
+        if (isWaitingForOpponent) return;
+        const matchChannel = channel;
         isWaitingForOpponent = true;
         const totalScore = myResults.filter(r => r.isCorrect).length;
-        const totalTime = Math.round((Date.now() - battleStartTime) / 1000);
+        const totalTime = myResults.reduce((sum, result) => sum + result.timeSpent, 0);
 
         // Broadcast finished payload
         if (channel) {
@@ -729,6 +754,7 @@ const BattleManager = (() => {
             });
         }
 
+        if (matchChannel !== channel) return;
         // If opponent also finished, show showdown!
         if (opponentResults) {
             clearInterval(timerInterval);
@@ -747,8 +773,10 @@ const BattleManager = (() => {
                             <span class="waiting-dot"></span>
                             <span>Waiting for ${opponent ? opponent.name : 'opponent'} to finish...</span>
                         </div>
+                        <button type="button" class="showdown-btn" id="leave-finished-battle">Back to topics</button>
                     </div>
                 `;
+                $('leave-finished-battle').onclick = () => PreviewApp.renderPostResultsChoice();
             }
         }
     }
@@ -968,56 +996,61 @@ const BattleManager = (() => {
     /**
      * Camera QR Scanner implementation
      */
-    function openCameraScanner() {
+    async function openCameraScanner() {
         const modal = $('qr-scanner-modal');
-        if (!modal) return;
+        if (!modal || scannerSession) return;
         modal.classList.remove('hidden');
 
         if (typeof Html5Qrcode === 'undefined') {
+            modal.classList.add('hidden');
             AppUI.notify('Camera scanner library not loaded. You can enter the code manually.');
             return;
         }
 
+        const session = {};
+        scannerSession = session;
         try {
-            html5QrScanner = new Html5Qrcode('qr-reader');
-            html5QrScanner.start(
+            await scannerClosing;
+            if (session !== scannerSession) return;
+            session.reader = new Html5Qrcode('qr-reader');
+            session.started = session.reader.start(
                 { facingMode: 'environment' },
                 {
                     fps: 10,
                     qrbox: { width: 240, height: 240 }
                 },
                 (decodedText) => {
-                    console.log('[Battle Scanner] Decoded code:', decodedText);
+                    if (session !== scannerSession) return;
                     closeCameraScanner();
                     joinRoom(decodedText.trim().toUpperCase());
                 },
                 (errorMessage) => {
                     // Ongoing scanning errors are normal frames without code
                 }
-            ).catch(err => {
-                console.warn('[Battle Scanner] Camera start error:', err);
-                AppUI.notify('Could not access camera. Please make sure camera permissions are allowed, or type the code manually.');
-                closeCameraScanner();
-            });
-        } catch (e) {
-            console.error('[Battle Scanner] Exception:', e);
+            );
+            await session.started;
+        } catch (error) {
+            if (session !== scannerSession) return;
             closeCameraScanner();
+            AppUI.notify('Could not access the camera. Enter the room code or check camera permissions.');
         }
     }
 
     function closeCameraScanner() {
-        const modal = $('qr-scanner-modal');
-        if (modal) modal.classList.add('hidden');
-
-        if (html5QrScanner) {
-            html5QrScanner.stop().then(() => {
-                html5QrScanner.clear();
-                html5QrScanner = null;
-            }).catch(e => {
-                console.warn('[Battle Scanner] Stop error:', e);
-                html5QrScanner = null;
-            });
-        }
+        $('qr-scanner-modal')?.classList.add('hidden');
+        const session = scannerSession;
+        scannerSession = null;
+        if (!session?.reader) return;
+        scannerClosing = (async () => {
+            try {
+                await session.started;
+                await session.reader.stop();
+            } catch (error) {
+                // Startup can fail when camera access is denied.
+            } finally {
+                session.reader.clear();
+            }
+        })().catch(error => console.warn('[Battle Scanner] Cleanup failed:', error));
     }
 
     function formatTime(seconds) {
@@ -1028,6 +1061,8 @@ const BattleManager = (() => {
     }
 
     function cleanupChannel() {
+        clearTimeout(joinTimeout);
+        joinTimeout = null;
         if (channel && window.supabaseClient) {
             try {
                 window.supabaseClient.removeChannel(channel);
@@ -1037,6 +1072,7 @@ const BattleManager = (() => {
     }
 
     function cleanup() {
+        clearInterval(countdownInterval);
         cleanupChannel();
         if (timerInterval) {
             clearInterval(timerInterval);

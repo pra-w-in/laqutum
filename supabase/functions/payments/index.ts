@@ -1,10 +1,17 @@
 import { admin, json, remote, required, serve } from '../_shared/http.ts';
 
 const AMOUNT = 149900;
+// Public merchant ID from the existing LaquTum checkout. Never embed the secret.
+const LIVE_KEY_ID = 'rzp_live_TbyTRoh7PHZNPf';
+function merchantKey() {
+  const id = Deno.env.get('RAZORPAY_KEY_ID') || LIVE_KEY_ID;
+  if (id !== LIVE_KEY_ID && !id.startsWith('rzp_test_')) throw new Error('Unexpected merchant account');
+  return id;
+}
 async function razor(path: string, options: RequestInit = {}) {
   return remote('https://api.razorpay.com/v1/' + path, {
     ...options, headers: { 'Content-Type': 'application/json',
-      Authorization: 'Basic ' + btoa(required('RAZORPAY_KEY_ID') + ':' + required('RAZORPAY_KEY_SECRET')) },
+      Authorization: 'Basic ' + btoa(merchantKey() + ':' + required('RAZORPAY_KEY_SECRET')) },
   });
 }
 serve(async (req, user) => {
@@ -13,7 +20,7 @@ serve(async (req, user) => {
     const order = await razor('orders', { method: 'POST', body: JSON.stringify({ amount: AMOUNT, currency: 'INR',
       receipt: crypto.randomUUID(), notes: { user_id: user.id, product: 'placement_pass_6months' } }) });
     await admin('payment_orders', { method: 'POST', body: JSON.stringify({ id: order.id, user_id: user.id, amount: AMOUNT }) });
-    return json({ orderId: order.id, key: required('RAZORPAY_KEY_ID'), amount: AMOUNT, currency: 'INR' });
+    return json({ orderId: order.id, key: merchantKey(), amount: AMOUNT, currency: 'INR' });
   }
   if (body.action !== 'verify') return json({ error: 'Invalid action' }, 400);
   const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = body;

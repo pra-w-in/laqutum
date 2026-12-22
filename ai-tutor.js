@@ -317,6 +317,8 @@ const AITutor = (() => {
             newChatBtn.addEventListener('click', () => {
                 if (messages.length > 0 && confirm('Start a fresh question thread?')) {
                     messages = [];
+                    isThinking = false;
+                    stopThinkingAnimation();
                     attachedImage = null;
                     renderChatUI();
                 }
@@ -479,6 +481,7 @@ const AITutor = (() => {
             preview.innerHTML = '';
         }
 
+        const thread = messages;
         messages.push(userMsg);
         isThinking = true;
 
@@ -495,7 +498,7 @@ const AITutor = (() => {
                 new Promise(resolve => setTimeout(resolve, MIN_PACING_MS))
             ]);
 
-            messages.push({
+            thread.push({
                 role: 'model',
                 text: aiResponseText,
                 timestamp: Date.now()
@@ -504,15 +507,17 @@ const AITutor = (() => {
             console.error('[AITutor] Query error:', err);
             // Fallback gracefully to LaquTum Methodology solver so the user ALWAYS gets an answer
             const fallbackText = 'The AI mentor is temporarily unavailable. Please try again shortly. Your lessons and practice are still available.';
-            messages.push({
+            thread.push({
                 role: 'model',
                 text: fallbackText,
                 timestamp: Date.now()
             });
         } finally {
-            isThinking = false;
-            stopThinkingAnimation();
-            updateFeedUI();
+            if (messages === thread) {
+                isThinking = false;
+                stopThinkingAnimation();
+                updateFeedUI();
+            }
         }
     }
 

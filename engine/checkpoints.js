@@ -398,7 +398,13 @@ const CheckpointsEngine = (function () {
         });
     }
 
+    function cancelCheckpoint() {
+        clearInterval(overallTimerInterval);
+        overallTimerInterval = null;
+    }
+
     return {
+        cancelCheckpoint,
         startCheckpoint
     };
 })();

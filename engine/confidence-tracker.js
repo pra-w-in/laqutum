@@ -119,7 +119,19 @@ const ConfidenceTracker = (function () {
         }
 
         if (authState) {
-            _state = authState;
+            // Older profiles stored getAllStates() summaries keyed directly by pattern.
+            _state = _createFreshState();
+            const savedPatterns = authState.patterns || authState;
+            for (const pattern of ALL_PATTERNS) {
+                const saved = savedPatterns[pattern];
+                if (!Number.isFinite(saved?.score)) continue;
+                const target = _state.patterns[pattern];
+                target.score = saved.score;
+                target.history = Array.isArray(saved.history) ? saved.history.slice() : [];
+                target.locked = !!saved.locked;
+                target.lastTouched = saved.lastTouched || null;
+                target.consecutiveMisses = saved.consecutiveMisses || 0;
+            }
         } else {
             const storage = _getStorage();
             const saved = storage.getItem(typeof UserStorage !== 'undefined' ? UserStorage.key(STORAGE_KEY) : STORAGE_KEY);
@@ -380,6 +392,11 @@ const ConfidenceTracker = (function () {
         return scores;
     }
 
+    function snapshot() {
+        _ensureInit();
+        return structuredClone(_state);
+    }
+
     function getAllStates() {
         _ensureInit();
         const result = {};
@@ -533,6 +550,7 @@ const ConfidenceTracker = (function () {
         getHistory,
         getAllScores,
         getAllStates,
+        snapshot,
         getExamFrequency,
         getTrapSeverity,
         computePriorityScore,

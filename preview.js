@@ -332,7 +332,13 @@ const PreviewApp = (() => {
         if (heartsEl) heartsEl.textContent = hearts;
     }
 
+    let screenRevision = 0;
+    let routeLessonDay = null;
     function showScreen(id) {
+        screenRevision++;
+        PracticeEngine.endPractice();
+        CheckpointsEngine.cancelCheckpoint();
+        if (id !== 'screen-socio' && $('#screen-socio')?.classList.contains('active')) SocioManager.closeChat();
         if (id !== 'screen-battle' && $('#screen-battle')?.classList.contains('active') && typeof BattleManager !== 'undefined') {
             BattleManager.cleanup();
         }
@@ -355,7 +361,7 @@ const PreviewApp = (() => {
         if (back) {
             const home = id === 'screen-dashboard' && currentDashboardTab === 'patterns' && state === 'CHOICE';
             back.style.visibility = home ? 'hidden' : 'visible';
-            const backLabel = id === 'screen-dashboard' && currentDashboardTab !== 'patterns'
+            const backLabel = state === 'ACCESS' ? 'Back' : id === 'screen-dashboard' && currentDashboardTab !== 'patterns'
                 ? 'Back to topics'
                 : (id === 'screen-lesson' || id === 'screen-quiz')
                     ? 'Leave lesson and return to topics'
@@ -402,7 +408,7 @@ const PreviewApp = (() => {
                 xp += 10;
                 updateStats();
                 showXPPopup('+10 XP');
-                setTimeout(onContinue, 800);
+                onContinue();
             } else {
                 hearts = Math.max(0, hearts - 1);
                 updateStats();
@@ -815,6 +821,7 @@ const PreviewApp = (() => {
 
     // ---------- Results (Real Pattern Confidence) ----------
     function renderResults() {
+        RouteManager.completeDay(1);
         state = 'RESULTS';
         setProgress(80);
         showScreen('screen-results');
@@ -825,7 +832,7 @@ const PreviewApp = (() => {
             AuthManager.updateCurrentUser({
                 hasCompletedDiagnostic: true,
                 quizResults: quizResults,
-                confidenceStates: engineReady ? ConfidenceTracker.getAllStates() : {}
+                confidenceStates: engineReady ? ConfidenceTracker.snapshot() : {}
             });
         }
 
@@ -896,6 +903,7 @@ const PreviewApp = (() => {
 
     // ---------- Post-Results Choice (Pattern-based, not topic-based) ----------
     function renderPostResultsChoice() {
+        routeLessonDay = null;
         state = 'CHOICE';
         showScreen('screen-dashboard');
         setProgress(100);
@@ -920,13 +928,9 @@ const PreviewApp = (() => {
         // Keep tool tabs predictable: a selected tab stays selected until Back is used.
         container.querySelectorAll('.dashboard-view-tab').forEach(tab => {
             tab.addEventListener('click', () => {
-                const clickedTab = tab.dataset.dtab;
-                currentDashboardTab = clickedTab;
-                container.querySelectorAll('.dashboard-view-tab').forEach(t => t.classList.remove('active'));
-                container.querySelectorAll('.dashboard-view-tab').forEach(t => t.setAttribute('aria-pressed', String(t === tab)));
-                tab.classList.add('active');
-                renderActiveDashboardTab();
-                wireAppBottomNav('home');
+                if (currentDashboardTab === tab.dataset.dtab) return;
+                currentDashboardTab = tab.dataset.dtab;
+                renderPostResultsChoice();
             });
         });
 
@@ -1014,10 +1018,12 @@ const PreviewApp = (() => {
         if (!data) return;
         if (data.action === 'open_pattern') {
             const found = allAptitudeTopics.find(t => t.id === data.topic);
-            if (found) selectedPickerTopic = found;
+
             const mapping = TOPIC_MAPPING[data.topic];
             checkPaywallAndStart(data.topic, () => {
-                startPatternFlow(data.pattern, mapping ? mapping.costumes : []);
+                routeLessonDay = data.day;
+                selectedPickerTopic = found || null;
+                return startPatternFlow(data.pattern, mapping ? mapping.costumes : []);
             });
         } else if (data.action === 'open_checkpoint') {
             showScreen('screen-quiz');
@@ -1030,6 +1036,15 @@ const PreviewApp = (() => {
         } else if (data.action === 'open_notebook') {
             currentDashboardTab = 'notebook';
             renderPostResultsChoice();
+            const done = document.createElement('button');
+            done.className = 'dashboard-back-topics-btn';
+            done.textContent = 'Finish review and return to my plan';
+            done.onclick = () => {
+                RouteManager.completeDay(data.day);
+                currentDashboardTab = 'route';
+                renderPostResultsChoice();
+            };
+            document.getElementById('dash-active-tab-container').append(done);
         } else if (data.action === 'open_first_move_drills') {
             // First move drills
             if (typeof PracticeEngine !== 'undefined' && engineReady) {
@@ -1038,6 +1053,7 @@ const PreviewApp = (() => {
                 if (questions.length > 0) {
                     showScreen('screen-quiz');
                     PracticeEngine.renderIndependentQuestion(document.getElementById('quiz-content'), questions[0], () => {
+                        RouteManager.completeDay(data.day);
                         showScreen('screen-dashboard');
                         renderPostResultsChoice();
                     });
@@ -1055,15 +1071,21 @@ const PreviewApp = (() => {
             const p = learner?.topicProgress?.[t.id];
             return p && !p.completed && Number.isInteger(p.flowIndex) && p.flowIndex >= 0;
         });
-        const next = resume || allAptitudeTopics.find(t => t.id === 'percentages');
+        const freeTopics = learner?.unlockedTopics || [];
+        const restricted = !hasFullAccess(learner) && freeTopics.length >= 2;
+        const next = restricted
+            ? allAptitudeTopics.find(t => freeTopics.includes(t.id) && !learner.topicProgress?.[t.id]?.completed) || resume || allAptitudeTopics[0]
+            : resume || allAptitudeTopics[0];
+        const nextLocked = restricted && !freeTopics.includes(next.id);
+        const nextAction = nextLocked ? 'View pricing' : learner?.topicProgress?.[next.id]?.completed ? 'Review topic' : resume?.id === next.id ? 'Continue lesson' : 'Start learning';
         const complete = allAptitudeTopics.filter(t => learner?.topicProgress?.[t.id]?.completed).length;
         const categories = [...new Set(allAptitudeTopics.map(t => t.category))];
         target.innerHTML = `
             <header class="workspace-heading"><div><h1>Your learning desk</h1><p>Choose a topic. Understand the pattern. Put it into practice.</p></div><span class="learning-count">${complete} of ${allAptitudeTopics.length} topics completed</span></header>
             <section class="next-lesson" aria-label="Your next lesson">
                 <div class="next-lesson-marker" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M8 5h16v23l-8-5-8 5V5Z" stroke="currentColor" stroke-width="2"/></svg></div>
-                <div class="next-lesson-copy"><p>${resume ? 'Continue where you left off' : 'A good place to start'}</p><h2>${next.label}</h2><span>${resume ? 'Your saved progress is ready.' : 'A short explanation, a worked example, then your turn.'}</span></div>
-                <button class="home-start-btn" id="workspace-continue">${resume ? 'Continue lesson' : 'Start learning'} <span aria-hidden="true">→</span></button>
+                <div class="next-lesson-copy"><p>${nextLocked ? 'Included in the Placement Pass' : restricted ? 'Your free topic' : resume ? 'Continue where you left off' : 'A good place to start'}</p><h2>${next.label}</h2><span>${resume ? 'Your saved progress is ready.' : 'A short explanation, a worked example, then your turn.'}</span></div>
+                <button class="home-start-btn" id="workspace-continue">${nextAction} <span aria-hidden="true">→</span></button>
             </section>
             <section class="topic-workspace" aria-labelledby="study-library">
                 <div class="library-heading"><h2 id="study-library">Topic library</h2><p>Learn at your own pace. Hints are available in every practice session.</p></div>
@@ -1073,12 +1095,20 @@ const PreviewApp = (() => {
                 <div id="all-topics-grid-container" class="topic-list"></div>
             </section>
             <details class="exam-shortcuts"><summary>Practice shortcuts by exam interest</summary><p>These open individual lessons, not a complete exam syllabus.</p><div class="exam-shortcut-links"><button class="company-card" id="card-infosys" data-topic="percentages">Infosys &amp; TCS · Percentages</button><button class="company-card" id="card-accenture" data-topic="seating-linear">Accenture &amp; Wipro · Seating</button><button class="company-card" id="card-amazon" data-topic="probability">Product companies · Probability</button><button class="company-card" id="card-gate" data-topic="hcf-lcm">GATE &amp; beyond · HCF and LCM</button></div></details>`;
-        function openTopic(id) {
+        let openingTopic = false;
+        async function openTopic(id) {
             const topic = allAptitudeTopics.find(t => t.id === id);
-            if (!topic) return;
-            selectedPickerTopic = topic;
+            if (!topic || openingTopic) return;
+            openingTopic = true;
             const mapping = TOPIC_MAPPING[id];
-            checkPaywallAndStart(id, () => mapping ? startPatternFlow(mapping.pattern, mapping.costumes) : renderTopicStudyPage(topic));
+            try {
+                await checkPaywallAndStart(id, () => {
+                    selectedPickerTopic = topic;
+                    return mapping ? startPatternFlow(mapping.pattern, mapping.costumes) : renderTopicStudyPage(topic);
+                });
+            } finally {
+                openingTopic = false;
+            }
         }
         target.querySelector('#workspace-continue').onclick = () => openTopic(next.id);
         target.querySelectorAll('.company-card').forEach(button => button.onclick = () => openTopic(button.dataset.topic));
@@ -1097,7 +1127,8 @@ const PreviewApp = (() => {
             list.innerHTML = topics.map(t => {
                 const saved = learner?.topicProgress?.[t.id];
                 const status = saved?.completed ? 'Completed' : saved ? 'In progress' : 'Not started';
-                const action = saved?.completed ? 'Review' : saved ? 'Continue' : 'Start';
+                const locked = !hasFullAccess(learner) && learner?.unlockedTopics?.length >= 2 && !learner.unlockedTopics.includes(t.id);
+                const action = locked ? 'Pricing' : saved?.completed ? 'Review' : saved ? 'Continue' : 'Start';
                 return `<button class="dashboard-topic-card" data-topic="${t.id}"><span class="topic-card-title"><strong>${t.label}</strong><small>${t.category}</small></span><span class="topic-state ${saved?.completed ? 'is-complete' : saved ? 'is-progress' : ''}">${status}</span><span class="topic-card-detail">${action}<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6" stroke="currentColor" stroke-width="1.7"/></svg></span></button>`;
             }).join('');
             list.querySelectorAll('[data-topic]').forEach(button => button.onclick = () => openTopic(button.dataset.topic));
@@ -1179,6 +1210,8 @@ const PreviewApp = (() => {
             battleBtn.dataset.wired = 'true';
             battleBtn.addEventListener('click', () => {
                 if (typeof BattleManager !== 'undefined') {
+                    if ($('#screen-battle')?.classList.contains('active')) return;
+                    state = 'BATTLE';
                     BattleManager.openLobby();
                 }
             });
@@ -1191,64 +1224,98 @@ const PreviewApp = (() => {
         }
     }
 
-    function renderAccessPage() {
+    function hasFullAccess(user) {
+        const topics = user?.unlockedTopics || [];
+        const paid = user?.isPaidTier && (!user.paidTierExpiresAt || Date.parse(user.paidTierExpiresAt) > Date.now());
+        return paid || user?.isAdmin || topics.includes('*') || topics.includes('all')
+            || allAptitudeTopics.every(topic => topics.includes(topic.id));
+    }
+
+    function finishesFreeAccess(user, topicId) {
+        const topics = user?.unlockedTopics || [];
+        return !hasFullAccess(user) && topics.length === 2 && topics.includes(topicId)
+            && !user.topicProgress?.[topicId]?.completed
+            && topics.every(id => id === topicId || user.topicProgress?.[id]?.completed);
+    }
+
+    function renderAccessPage(reason = '', topicId = '') {
+        const user = AuthManager.getCurrentUserSync();
+        if (!user) return AuthManager.openAuthModal(open);
+        const full = hasFullAccess(user);
+        const topics = allAptitudeTopics.filter(t => user.unlockedTopics?.includes(t.id));
+        const requested = allAptitudeTopics.find(t => t.id === topicId);
+        const pending = UserStorage.read('laqtum_pending_payment', null);
+        const fromGuide = currentDashboardTab === 'coverage' && reason === 'guide';
+        const count = allAptitudeTopics.length;
         state = 'ACCESS';
         showScreen('screen-dashboard');
-        setProgress(100);
-        const container = document.getElementById('dashboard-content');
-        if (!container) return;
-
-        const currentUser = typeof AuthManager !== 'undefined' ? AuthManager.getCurrentUserSync() : null;
-        const userName = currentUser ? currentUser.name : 'Aptitude Student';
-        const userEmail = currentUser ? currentUser.email : 'Student Account';
-        const targetExam = currentUser && currentUser.targetExam ? currentUser.targetExam : 'IT & Product Companies';
-        const aptitudeLevel = currentUser && currentUser.aptitudeLevel ? currentUser.aptitudeLevel : 'Intermediate';
-
-        container.innerHTML = `
-            <div class="user-home-wrap" style="text-align:center;">
-                <div class="user-home-hero" style="margin-bottom:28px;">
-                    <div style="width:72px;height:72px;border-radius:50%;background:rgba(66, 100, 81, 0.15);border:2px solid #426451;display:flex;align-items:center;justify-content:center;font-size:2rem;margin:0 auto 14px;box-shadow:none;">
-                        👤
-                    </div>
-                    <h2 style="font-size:1.6rem;font-weight:800;color:#222e28;margin:0 0 4px 0;">${userName}</h2>
-                    <div style="font-size:0.85rem;color:#657169;">${userEmail}</div>
-                </div>
-
-                <div style="display:flex;flex-direction:column;gap:14px;margin-bottom:28px;">
-                    <div class="company-card" style="padding:18px;">
-                        <div style="font-size:0.75rem;font-weight:700;color:#426451;text-transform:uppercase;letter-spacing:1px;margin-bottom:6px;">Main Target Goal</div>
-                        <div style="font-size:1.1rem;font-weight:800;color:#222e28;">${targetExam}</div>
-                    </div>
-
-                    <div class="company-card" style="padding:18px;">
-                        <div style="font-size:0.75rem;font-weight:700;color:#426451;text-transform:uppercase;letter-spacing:1px;margin-bottom:6px;">Aptitude Knowledge Level</div>
-                        <div style="font-size:1.1rem;font-weight:800;color:#222e28;">${aptitudeLevel}</div>
-                    </div>
-
-                    <div class="company-card" style="padding:18px;">
-                        <div style="font-size:0.75rem;font-weight:700;color:#385f75;text-transform:uppercase;letter-spacing:1px;margin-bottom:6px;">Access Engine</div>
-                        <div style="font-size:1.1rem;font-weight:800;color:#222e28;">💎 LaquTum Full Pattern Engine Access</div>
-                    </div>
-                </div>
-
-                <button id="access-logout-btn" style="width:100%;padding:14px;background:rgba(255,92,122,0.15);border:1px solid rgba(255,92,122,0.4);color:#426451;border-radius:16px;font-weight:800;cursor:pointer;transition:all 0.2s ease;">
-                    Sign Out / Switch Account
-                </button>
-            </div>
-        `;
-
-        const logoutBtn = document.getElementById('access-logout-btn');
-        if (logoutBtn) {
-            logoutBtn.addEventListener('click', () => {
-                if (typeof AuthManager !== 'undefined') {
-                    AuthManager.logOut();
-                    location.reload();
-                }
-            });
-        }
-
         wireAppBottomNav('access');
         $('.preview-action-bar').classList.add('hidden');
+        const container = document.getElementById('dashboard-content');
+        const expiry = user.isPaidTier && user.paidTierExpiresAt
+            ? new Date(user.paidTierExpiresAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' }) : '';
+        let intro = 'Choose any two topics for free, or get access to the full library.';
+        if (topics.length === 2) intro = 'You can keep practising your two free topics whenever you like.';
+        if (reason === 'locked') intro = (requested?.label || 'This topic') + ' is included in the Placement Pass.';
+        if (reason === 'completed') intro = 'You finished both free topics and earned 25 XP for the second one. You can review them anytime.';
+        if (full) intro = expiry ? 'Your Placement Pass is active until ' + expiry + '.' : 'Your account already has full access.';
+        container.innerHTML = `
+            <section class="pricing-page" aria-labelledby="pricing-title">
+                <h1 id="pricing-title">Pricing</h1>
+                <p class="pricing-intro"></p>
+                <div class="pricing-offer">
+                    <div class="pricing-details">
+                        <h2>Placement Pass</h2>
+                        <p>All ${count} topics for six months</p>
+                        <ul>
+                            <li>Worked examples, practice questions and hints</li>
+                            <li>A 14-day study plan with two timed checkpoints</li>
+                            <li>Review mistakes and retry questions at your pace</li>
+                        </ul>
+                    </div>
+                    <div class="pricing-total">
+                        ${full ? '<strong>Full access</strong><p>All topics unlocked</p>' : `
+                            <strong>₹1,499</strong>
+                            <p>One payment for six months</p>
+                            <button type="button" id="paywall-upgrade-btn">${pending ? 'Retry verification' : 'Pay ₹1,499'}</button>
+                            <small>Razorpay checkout · No auto-renewal</small>`}
+                        <p role="status" id="payment-status"></p>
+                    </div>
+                </div>
+                ${full ? '' : `<section class="pricing-free">
+                    <h2>Free access <span>₹0</span></h2>
+                    <p>${topics.length ? 'Your topics' : 'The first two topics you open are yours to keep.'}</p>
+                    ${topics.map(t => `<button class="pricing-topic" data-free-topic="${t.id}">${t.label}<span>${user.topicProgress?.[t.id]?.completed ? 'Review' : 'Continue'}</span></button>`).join('')}
+                    ${topics.length === 1 ? '<p>You can choose one more free topic.</p>' : ''}
+                </section>`}
+                <div class="pricing-links">
+                    <button type="button" id="paywall-close-btn">${fromGuide ? 'Back to exam guide' : 'Back to topics'}</button>
+                    ${fromGuide ? '' : '<button type="button" id="paywall-view-coverage-btn">View exam guide</button>'}
+                </div>
+            </section>`;
+        container.querySelector('.pricing-intro').textContent = intro;
+        container.querySelector('#paywall-close-btn').onclick = () => {
+            currentDashboardTab = fromGuide ? 'coverage' : 'patterns';
+            renderPostResultsChoice();
+        };
+        const guide = container.querySelector('#paywall-view-coverage-btn');
+        if (guide) guide.onclick = () => {
+            currentDashboardTab = 'coverage';
+            renderPostResultsChoice();
+        };
+        container.querySelectorAll('[data-free-topic]').forEach(button => {
+            button.onclick = () => {
+                currentDashboardTab = 'patterns';
+                renderPostResultsChoice();
+                container.querySelector(`.dashboard-topic-card[data-topic="${button.dataset.freeTopic}"]`).click();
+            };
+        });
+        const pay = container.querySelector('#paywall-upgrade-btn');
+        if (pay) {
+            const status = container.querySelector('#payment-status');
+            if (pending) status.textContent = 'A payment is waiting for verification. Check its status before paying again.';
+            pay.onclick = () => startCheckout(user, pay, status);
+        }
     }
 
     // ---------- Pattern Picker (replaces old topic picker) ----------
@@ -1644,28 +1711,35 @@ const PreviewApp = (() => {
 
         document.getElementById('study-complete-btn').addEventListener('click', () => {
             xp += 25;
+            if (routeLessonDay) RouteManager.completeDay(routeLessonDay);
+            const learner = AuthManager.getCurrentUserSync();
+            const showPricing = learner && finishesFreeAccess(learner, topic.id);
+            if (learner) {
+                learner.topicProgress ||= {};
+                learner.topicProgress[topic.id] = { completed: true, flowIndex: 1, lastUpdated: Date.now() };
+                AuthManager.updateCurrentUser({ topicProgress: learner.topicProgress, xp }).catch(error => AppUI.notify(error.message));
+            }
             updateStats();
             showXPPopup('+25 XP');
-            const mascotW = container.querySelector('.mascot-wrap');
-            if (mascotW) {
-                mascotW.querySelector('.mascot-svg').outerHTML = getMascotSVG('happy');
-                mascotW.querySelector('.mascot-bubble').textContent = `Awesome job! You earned 25 XP mastering ${topic.label}! 🎉`;
-            }
+            if (showPricing) return renderAccessPage('completed');
+            const message = container.querySelector('.lesson-context p');
+            if (message) message.textContent = `You earned 25 XP for mastering ${topic.label}.`;
             const btn = document.getElementById('study-complete-btn');
             btn.textContent = 'Explore More Concepts →';
             btn.style.background = '#edf1ea';
             btn.onclick = () => {
                 pickerPage = 0;
                 selectedPickerTopic = null;
-                renderTopicPickerPage();
+                renderPostResultsChoice();
             };
-        });
+        }, { once: true });
 
         $('.preview-action-bar').classList.add('hidden');
     }
 
 
     async function checkPaywallAndStart(topicId, onSuccessCallback) {
+        const revision = screenRevision;
         let currentUser = typeof AuthManager !== 'undefined' ? AuthManager.getCurrentUserSync() : null;
         if (!currentUser && typeof AuthManager !== 'undefined') {
             try {
@@ -1675,6 +1749,7 @@ const PreviewApp = (() => {
             }
         }
 
+        if (revision !== screenRevision) return;
         if (!currentUser) {
             AppUI.notify("Please log in to start learning.");
             if (typeof AuthManager !== 'undefined') {
@@ -1685,15 +1760,8 @@ const PreviewApp = (() => {
 
         let unlocked = currentUser.unlockedTopics || [];
         
-        // If Full Access granted via CRM ('*' wildcard, 'all'), Admin, or already unlocked, proceed immediately
-        const hasFullAccess = currentUser.isPaidTier || unlocked.includes('*') || 
-                             unlocked.includes('all') || 
-                             currentUser.isAdmin || 
-                             (typeof allAptitudeTopics !== 'undefined' && allAptitudeTopics.length > 0 && unlocked.length >= allAptitudeTopics.length);
-        
-        if (hasFullAccess || unlocked.includes(topicId)) {
-            onSuccessCallback();
-            return;
+        if (hasFullAccess(currentUser) || unlocked.includes(topicId)) {
+            return onSuccessCallback();
         }
 
         // Check slots: smoothly unlock first 2 free topics
@@ -1706,130 +1774,114 @@ const PreviewApp = (() => {
                     } catch (error) { AppUI.notify(error.message); return; }
                 }
             }
-            onSuccessCallback();
+            if (revision === screenRevision) return onSuccessCallback();
         } else {
-            showPaywall();
+            renderAccessPage('locked', topicId);
         }
     }
 
     function showPaywall() {
-        if (document.getElementById('placement-paywall')) return;
-        const overlay = document.createElement('div');
-        overlay.id = 'placement-paywall';
-        overlay.className = 'app-dialog-overlay';
-        overlay.style.position = 'fixed';
-        overlay.style.inset = '0';
-        overlay.style.backgroundColor = 'rgba(30, 40, 34, 0.30)';
-        overlay.style.backdropFilter = 'blur(5px)';
-        overlay.style.display = 'flex';
-        overlay.style.justifyContent = 'center';
-        overlay.style.alignItems = 'center';
-        overlay.style.zIndex = '9999';
+        renderAccessPage('guide');
+    }
 
-        overlay.innerHTML = `
-            <div role="dialog" aria-modal="true" aria-label="Complete placement pass" class="placement-paywall-card" style="background:#ffffff; border:1.5px solid #426451; border-radius:20px; padding:32px; max-width:440px; text-align:center; color:#222e28; font-family:sans-serif; box-shadow:none;">
-                <div style="font-size:0.75rem; font-weight:800; color:#426451; text-transform:uppercase; letter-spacing:1px; margin-bottom:8px;">Complete Placement Pass</div>
-                <h3 style="margin:0 0 8px 0; font-size:1.7rem; font-weight:900; color:#222e28;">₹1,499 <span style="font-size:0.9rem; font-weight:500; color:#657169;">/ 6 Months Access</span></h3>
-                <p style="color:#222e28; margin-bottom:16px; font-size:0.88rem; line-height:1.5;">Start with two topics for free. Continue with the complete library and a structured study plan.</p>
-                <div style="text-align:left; background:#f2f4ef; border-radius:12px; padding:14px; margin-bottom:20px; font-size:0.82rem; color:#222e28; display:flex; flex-direction:column; gap:8px;">
-                    <div><strong>14-Day Structured Route</strong> (25-35 mins/day)</div>
-                    <div><strong>Unlabelled Independent Practice</strong> + 3-Step Hint Ladders</div>
-                    <div><strong>Mistake Notebook</strong> with Spaced Retries (Days 1, 3, 7)</div>
-                    <div><strong>2 Timed Checkpoint Simulators</strong> with tactical feedback</div>
-                    <div><strong>Bounded Support:</strong> 3 Written Doubt Reviews (48h SLA)</div>
-                </div>
-                <button id="paywall-upgrade-btn" style="width:100%; padding:14px; background:#edf1ea; color:#222e28; border:none; border-radius:12px; font-weight:800; cursor:pointer; font-size:1rem; margin-bottom:10px; box-shadow:none;">Get Complete Access — ₹1,499</button>
-                <button id="paywall-view-coverage-btn" style="width:100%; padding:10px; background:transparent; color:#426451; border:1px solid rgba(66, 100, 81, 0.16); border-radius:10px; font-weight:700; cursor:pointer; font-size:0.85rem; margin-bottom:10px;">View Exam Coverage Map</button>
-                <button id="paywall-close-btn" style="width:100%; padding:8px; background:transparent; color:#657169; border:none; cursor:pointer; font-size:0.82rem;">Maybe Later</button>
-            </div>
-        `;
-
-        document.body.appendChild(overlay);
-
-        const coverageBtn = document.getElementById('paywall-view-coverage-btn');
-        if (coverageBtn) {
-            coverageBtn.onclick = () => {
-                overlay.remove();
-                currentDashboardTab = 'coverage';
-                renderPostResultsChoice();
+    async function loadCheckout() {
+        if (window.Razorpay) return;
+        await new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            const timer = setTimeout(() => script.onerror(), 15000);
+            script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+            script.onload = () => { clearTimeout(timer); resolve(); };
+            script.onerror = () => {
+                clearTimeout(timer);
+                script.remove();
+                reject(new Error('Checkout failed to load.'));
             };
+            document.head.appendChild(script);
+        });
+    }
+
+    let checkoutBusy = false;
+    async function startCheckout(user, button, status) {
+        if (checkoutBusy || button.disabled) {
+            status.textContent = 'Another checkout is in progress. Finish it before starting another payment.';
+            return;
         }
-
-        document.getElementById('paywall-upgrade-btn').onclick = async () => {
-            const btn = document.getElementById('paywall-upgrade-btn');
-            const restore = () => { btn.textContent = 'Upgrade Now'; btn.disabled = false; };
-            btn.textContent = 'Loading Secure Checkout...';
-            btn.disabled = true;
-            try {
-                if (typeof window.Razorpay === 'undefined') {
-                    await new Promise((resolve, reject) => {
-                        const script = document.createElement('script');
-                        const timeout = setTimeout(() => { script.remove(); reject(new Error('Checkout timed out. Please try again.')); }, 15000);
-                        script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-                        script.onload = () => { clearTimeout(timeout); resolve(); };
-                        script.onerror = () => { clearTimeout(timeout); script.remove(); reject(new Error('Unable to load checkout. Please try again.')); };
-                        document.body.appendChild(script);
-                    });
-                }
-                const pending = UserStorage.read('laqtum_pending_payment', null);
-                if (pending) {
-                    await SecureAPI.call('payments', { action: 'verify', ...pending });
-                    UserStorage.write('laqtum_pending_payment', null);
-                    await AuthManager.getCurrentUser();
-                    overlay.remove();
-                    renderPostResultsChoice();
-                    return;
-                }
-                const order = await SecureAPI.call('payments', { action: 'create' });
-                const currentUser = AuthManager.getCurrentUserSync() || {};
-                const rzp = new window.Razorpay({
-                    key: order.key, order_id: order.orderId, amount: order.amount, currency: order.currency,
-                    name: 'LaquTum', description: 'Complete 14-Day Placement Pass (6 Months Access)',
-                    prefill: { name: currentUser.name || '', email: currentUser.email || '' },
-                    theme: { color: '#8B5CF6' }, modal: { ondismiss: restore },
-                    handler: async response => {
-                        UserStorage.write('laqtum_pending_payment', response);
-                        try {
-                            btn.textContent = 'Verifying payment...';
-                            await SecureAPI.call('payments', { action: 'verify', ...response });
-                            UserStorage.write('laqtum_pending_payment', null);
-                            await AuthManager.getCurrentUser();
-                            AppUI.notify('Welcome to LaquTum! Your six-month placement pass is active.');
-                            overlay.remove();
-                            if (state === 'PICKER') renderTopicPickerPage();
-                            else renderPostResultsChoice();
-                        } catch (error) {
-                            AppUI.notify('Your payment could not yet be verified. Please keep your payment ID: ' + response.razorpay_payment_id + '. Retry verification before making another payment.');
-                            btn.textContent = 'Retry Verification';
-                            btn.disabled = false;
-                            btn.onclick = async () => {
-                                btn.disabled = true;
-                                try {
-                                    await SecureAPI.call('payments', { action: 'verify', ...response });
-                                    UserStorage.write('laqtum_pending_payment', null);
-                                    await AuthManager.getCurrentUser();
-                                    overlay.remove();
-                                    renderPostResultsChoice();
-                                } catch (error) { AppUI.notify(error.message); btn.disabled = false; }
-                            };
-                        }
-                    }
-                });
-                rzp.on('payment.failed', response => { AppUI.notify('Payment failed: ' + response.error.description); restore(); });
-                rzp.open();
-            } catch (error) { AppUI.notify(error.message); restore(); }
+        checkoutBusy = true;
+        button.disabled = true;
+        const pendingKey = 'laqtum_pending_payment';
+        const sameUser = () => AuthManager.getCurrentUserSync()?.id === user.id;
+        const restore = message => {
+            checkoutBusy = false;
+            button.disabled = false;
+            button.textContent = UserStorage.read(pendingKey, null) ? 'Retry verification' : 'Pay ₹1,499';
+            status.textContent = message;
         };
-
-        document.getElementById('paywall-close-btn').onclick = () => overlay.remove();
-        AppUI.attachModal(overlay, overlay.querySelector('[role=dialog]'));
+        async function verify(response) {
+            button.textContent = 'Verifying payment…';
+            try {
+                if (!sameUser()) throw new Error('Account changed');
+                const result = await SecureAPI.call('payments', { ...response, action: 'verify' });
+                if (!result?.verified) throw new Error('Pending verification');
+                const refreshed = await AuthManager.getCurrentUser();
+                if (refreshed?.id !== user.id || !hasFullAccess(refreshed)) throw new Error('Pass pending');
+                UserStorage.write(pendingKey, null, user.id);
+                checkoutBusy = false;
+                if (button.isConnected || state === 'ACCESS') renderAccessPage('paid');
+                AppUI.notify('Payment verified. All topics are unlocked.');
+            } catch {
+                restore('We could not confirm payment ' + response.razorpay_payment_id + '. Retry verification without paying again.');
+            }
+        }
+        if (!sameUser()) return restore('Sign in again to open checkout.');
+        if (hasFullAccess(AuthManager.getCurrentUserSync())) {
+            checkoutBusy = false;
+            return renderAccessPage();
+        }
+        const pending = UserStorage.read(pendingKey, null);
+        if (pending) return verify(pending);
+        button.textContent = 'Opening checkout…';
+        status.textContent = '';
+        try {
+            const order = await SecureAPI.call('payments', { action: 'create' });
+            const localTest = ['localhost', '127.0.0.1'].includes(location.hostname) && order.key?.startsWith('rzp_test_');
+            if (!order.orderId || order.amount !== 149900 || order.currency !== 'INR' || (!localTest && !order.key?.startsWith('rzp_live_'))) {
+                throw new Error('Invalid checkout configuration');
+            }
+            if (!button.isConnected || !sameUser()) return restore('');
+            await loadCheckout();
+            if (!button.isConnected || !sameUser()) return restore('');
+            let submitted = false;
+            const checkout = new window.Razorpay({
+                key: order.key, order_id: order.orderId, amount: order.amount, currency: order.currency,
+                name: 'LaquTum', description: 'Placement Pass · Six months',
+                prefill: { name: user.name || '', email: user.email || '' },
+                theme: { color: '#303030' },
+                modal: { ondismiss: () => { if (!submitted) restore('Checkout closed. You can try again anytime.'); } },
+                handler: response => {
+                    if (submitted) return;
+                    submitted = true;
+                    UserStorage.write(pendingKey, response, user.id);
+                    verify(response);
+                }
+            });
+            checkout.on('payment.failed', () => {
+                status.textContent = 'Payment failed. Retry in checkout or close it to return to pricing.';
+            });
+            checkout.open();
+        } catch {
+            restore('Checkout is unavailable. Please try again later. Your free topics are still available.');
+        }
     }
 
     // ---------- Pattern Teaching Flow (Six-Step Unit) ----------
     async function startPatternFlow(pattern, costumes) {
-        currentPatternFlow = pattern;
+        const revision = screenRevision;
 
         // Ensure engine is fully initialized before querying
         await ensureEngineReady();
+
+        if (revision !== screenRevision) return;
+        currentPatternFlow = pattern;
 
         const reentryStep = (engineReady && typeof ConfidenceTracker !== 'undefined')
             ? ConfidenceTracker.getReentryStep(pattern)
@@ -1944,7 +1996,9 @@ const PreviewApp = (() => {
         $('.preview-action-bar').classList.add('hidden');
     }
 
-    function renderExplanation(explanation, nextQuestion) {
+    function renderExplanation(explanation, nextQuestion, visited = new Set()) {
+        if (visited.has(explanation.id)) return renderPatternQuestion(currentFlowIndex);
+        visited.add(explanation.id);
         state = 'LESSON';
         showScreen('screen-lesson');
         setProgress(90);
@@ -1966,7 +2020,7 @@ const PreviewApp = (() => {
                 <div class="understanding-question">What would help you now?</div>
                 <div style="display:flex;flex-direction:column;gap:8px;" id="explanation-checkpoint">
                     <button class="comp-btn" data-comp="understood">I understand — give me a question</button>
-                    <button class="comp-btn" data-comp="slightly_understood">Show me another example</button>
+                    <button class="comp-btn" data-comp="slightly_understood">Walk me through an example</button>
                     <button class="comp-btn" data-comp="nothing_understood">Explain it more simply</button>
                 </div>
             </div>
@@ -1978,7 +2032,9 @@ const PreviewApp = (() => {
                 const checkpoint = explanation.checkpoint_options;
 
                 if (checkpoint && checkpoint[comp]) {
-                    const nextId = checkpoint[comp].next;
+                    const nextId = comp === 'slightly_understood' && checkpoint.cant_apply_but_understood
+                        ? checkpoint.cant_apply_but_understood.next
+                        : checkpoint[comp].next;
                     const resolved = engineReady ? ContentBank.resolveNext(nextId) : null;
 
                     if (resolved === 'CONTINUE' || resolved === null) {
@@ -1989,9 +2045,9 @@ const PreviewApp = (() => {
                             advanceFlow();
                         }
                     } else if (resolved.type === 'question') {
-                        renderSingleQuestion(resolved);
+                        renderPatternQuestion(currentFlowIndex, resolved);
                     } else if (resolved.type === 'explanation') {
-                        renderExplanation(resolved, nextQuestion);
+                        renderExplanation(resolved, nextQuestion, visited);
                     } else if (resolved.type === 'clarification') {
                         renderClarification(resolved, explanation);
                     } else if (resolved.type === 'guided_walkthrough') {
@@ -2080,7 +2136,7 @@ const PreviewApp = (() => {
                     if (walkthrough.then && engineReady) {
                         const targetQ = ContentBank.getById(walkthrough.then);
                         if (targetQ && targetQ.type === 'question') {
-                            renderSingleQuestion(targetQ);
+                            renderPatternQuestion(currentFlowIndex, targetQ);
                             return;
                         }
                     }
@@ -2111,11 +2167,11 @@ const PreviewApp = (() => {
         `;
 
         document.getElementById('escalation-continue').addEventListener('click', () => {
-            advanceFlow();
+            renderPatternQuestion(currentFlowIndex);
         });
     }
 
-    function renderPatternQuestion(index) {
+    function renderPatternQuestion(index, entry = currentFlowEntries[index]) {
         if (index >= currentFlowEntries.length) {
             renderPatternComplete();
             return;
@@ -2123,7 +2179,6 @@ const PreviewApp = (() => {
 
         state = 'LESSON';
         currentFlowIndex = index;
-        const entry = currentFlowEntries[index];
 
         showScreen('screen-quiz');
         setProgress((index / currentFlowEntries.length) * 100);
@@ -2231,24 +2286,6 @@ const PreviewApp = (() => {
         $('.preview-action-bar').classList.add('hidden');
     }
 
-    function renderSingleQuestion(entry) {
-        // Insert this question as a one-off, then return to flow
-        const savedIndex = currentFlowIndex;
-        const tempEntries = currentFlowEntries;
-        currentFlowEntries = [entry];
-        currentFlowIndex = 0;
-
-        const origAdvance = advanceFlow;
-        // Override advance to go back to main flow
-        advanceFlow = () => {
-            currentFlowEntries = tempEntries;
-            currentFlowIndex = savedIndex;
-            advanceFlow = origAdvance;
-            origAdvance();
-        };
-
-        renderPatternQuestion(0);
-    }
 
     function handleComprehensionRoute(entry, comp, wasCorrect) {
         const checkpoint = entry.post_answer_checkpoint;
@@ -2268,7 +2305,7 @@ const PreviewApp = (() => {
             } else if (resolved.type === 'escalation') {
                 renderEscalation(resolved);
             } else if (resolved.type === 'question') {
-                renderSingleQuestion(resolved);
+                renderPatternQuestion(currentFlowIndex, resolved);
             }
         } else {
             advanceFlow();
@@ -2279,6 +2316,7 @@ const PreviewApp = (() => {
         try {
             currentFlowIndex++;
 
+            let showPricing = false;
             // Persist topic progress to user profile
             const currentUser = typeof AuthManager !== 'undefined' ? AuthManager.getCurrentUserSync() : null;
             if (currentUser && selectedPickerTopic) {
@@ -2286,26 +2324,28 @@ const PreviewApp = (() => {
                 currentUser.topicProgress = currentUser.topicProgress || {};
                 const totalEntries = (currentFlowEntries && currentFlowEntries.length) ? currentFlowEntries.length : 0;
                 const isCompleted = currentFlowIndex >= totalEntries;
+                showPricing = isCompleted && finishesFreeAccess(currentUser, topicId);
                 currentUser.topicProgress[topicId] = {
                     flowIndex: currentFlowIndex,
-                    completed: isCompleted,
+                    completed: isCompleted || !!currentUser.topicProgress[topicId]?.completed,
                     lastUpdated: Date.now()
                 };
+                if (isCompleted) xp += 25;
                 try {
                     AuthManager.updateCurrentUser({
                         topicProgress: currentUser.topicProgress,
                         xp: xp,
                         streak: streak,
                         hearts: hearts,
-                        confidenceStates: typeof engineReady !== 'undefined' && engineReady && typeof ConfidenceTracker !== 'undefined' ? ConfidenceTracker.getAllStates() : {}
-                    });
+                        confidenceStates: typeof engineReady !== 'undefined' && engineReady && typeof ConfidenceTracker !== 'undefined' ? ConfidenceTracker.snapshot() : {}
+                    }).catch(error => AppUI.notify(error.message));
                 } catch (syncErr) {
                     console.warn('[PreviewApp] User progress update error:', syncErr);
                 }
             }
 
             if (!currentFlowEntries || currentFlowEntries.length === 0 || currentFlowIndex >= currentFlowEntries.length) {
-                renderPatternComplete();
+                renderPatternComplete(showPricing);
                 return;
             }
 
@@ -2339,13 +2379,14 @@ const PreviewApp = (() => {
         }
     }
 
-    function renderPatternComplete() {
+    function renderPatternComplete(showPricing = false) {
+        if (routeLessonDay) RouteManager.completeDay(routeLessonDay);
         state = 'STUDY';
         setProgress(100);
         showScreen('screen-lesson');
-        xp += 25;
         updateStats();
 
+        if (showPricing) return renderAccessPage('completed');
         const pattern = currentPatternFlow;
         const name = selectedPickerTopic ? selectedPickerTopic.label : (PATTERN_NAMES[pattern] || pattern);
 
@@ -2417,7 +2458,7 @@ const PreviewApp = (() => {
             // Sync user stats from AuthManager
             xp = currentUser.xp || 0;
             streak = currentUser.streak || 1;
-            hearts = currentUser.hearts || 5;
+            hearts = currentUser.hearts ?? 5;
             updateStats();
 
             // Bypass Survey and Diagnostic Quiz as requested by user
@@ -2427,13 +2468,18 @@ const PreviewApp = (() => {
     }
 
     function close() {
+        screenRevision++;
+        PracticeEngine.endPractice();
+        CheckpointsEngine.cancelCheckpoint();
+        SocioManager.closeChat();
+        BattleManager.cleanup();
         const currentUser = typeof AuthManager !== 'undefined' ? AuthManager.getCurrentUserSync() : null;
         if (currentUser) {
             AuthManager.updateCurrentUser({
                 xp: xp,
                 streak: streak,
                 hearts: hearts,
-                confidenceStates: typeof engineReady !== 'undefined' && engineReady ? ConfidenceTracker.getAllStates() : {}
+                confidenceStates: typeof engineReady !== 'undefined' && engineReady ? ConfidenceTracker.snapshot() : {}
             });
         }
 
@@ -2461,7 +2507,8 @@ const PreviewApp = (() => {
                 surveyStep--;
                 renderSurvey();
             } else if (state === 'QUIZ') {
-                renderSurvey();
+                if (currentDashboardTab === 'route') renderPostResultsChoice();
+                else renderSurvey();
             } else if (state === 'GENUINE_CHECK') {
                 renderQuiz();
             } else if (state === 'GUESS_JOKE') {
@@ -2475,6 +2522,8 @@ const PreviewApp = (() => {
                 } else {
                     renderPostResultsChoice();
                 }
+            } else if (state === 'ACCESS') {
+                document.getElementById('paywall-close-btn').click();
             } else if (state === 'ASK') {
                 renderPostResultsChoice();
             } else if (state === 'PICKER') {

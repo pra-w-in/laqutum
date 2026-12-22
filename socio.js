@@ -139,14 +139,18 @@ const SocioManager = (() => {
                 .select('*')
                 .or(`from_user.eq.${userId},to_user.eq.${userId}`);
             if (error || !data) return localConns;
-            return [...localConns, ...data];
+            const byPair = new Map();
+            for (const conn of [...localConns, ...data]) {
+                byPair.set(JSON.stringify([conn.from_user, conn.to_user].sort()), conn);
+            }
+            return [...byPair.values()];
         } catch (e) {
             return localConns;
         }
     }
 
     async function sendConnectionRequest(toUserId) {
-        if (!socioProfile) return;
+        if (!socioProfile || getConnectionStatus(toUserId) !== 'none') return;
         const newConn = {
             id: 'conn_' + Date.now().toString(36),
             from_user: socioProfile.user_id,
@@ -158,8 +162,8 @@ const SocioManager = (() => {
             const current = JSON.parse(localStorage.getItem('laqutum_socio_conns_' + socioProfile.user_id) || '[]');
             current.push(newConn);
             localStorage.setItem('laqutum_socio_conns_' + socioProfile.user_id, JSON.stringify(current));
-            connections = current;
         } catch (e) {}
+        connections = [...connections, newConn];
 
         if (window.supabaseClient) {
             try {
@@ -558,9 +562,17 @@ const SocioManager = (() => {
         renderTabContent();
     }
 
-    async function renderTabContent(searchQuery = '') {
-        const contentEl = document.getElementById('socio-tab-content');
-        if (!contentEl) return;
+    async function renderTabContent(searchQuery = document.getElementById('socio-search')?.value.trim() || '') {
+        const search = document.getElementById('socio-search');
+        if (search) {
+            search.parentElement.hidden = currentTab === 'earn';
+            search.placeholder = currentTab === 'notes' ? 'Search note titles and topics…' : 'Search students, colleges, interests…';
+            search.setAttribute('aria-label', search.placeholder);
+        }
+        const host = document.getElementById('socio-tab-content');
+        if (!host) return;
+        const contentEl = document.createElement('div');
+        host.replaceChildren(contentEl);
 
         switch (currentTab) {
             case 'discover':
@@ -581,7 +593,10 @@ const SocioManager = (() => {
     // ─── TAB: DISCOVER ───────────────────────────
     async function renderDiscover(el, query) {
         el.innerHTML = '<div style="text-align:center;padding:24px;color:#526179;">Loading students...</div>';
-        allProfiles = await loadAllProfiles();
+        const [profiles, links] = await Promise.all([loadAllProfiles(), loadConnections(socioProfile.user_id)]);
+        if (!el.isConnected) return;
+        allProfiles = profiles;
+        connections = links;
 
         let filtered = allProfiles;
         if (query) {
@@ -639,7 +654,7 @@ const SocioManager = (() => {
                         <span class="socio-user-badge socio-badge-xp">${profile.xp_earned || 0} XP</span>
                     </div>
                 </div>
-                <button class="socio-connect-btn ${btnClass}" data-connect="${profile.user_id}">${btnText}</button>
+                <button ${connectionStatus === 'none' ? '' : 'disabled'} class="socio-connect-btn ${btnClass}" data-connect="${profile.user_id}">${btnText}</button>
             </div>
         `;
     }
@@ -658,6 +673,7 @@ const SocioManager = (() => {
         el.querySelectorAll('.socio-connect-btn.connect').forEach(btn => {
             btn.addEventListener('click', async (e) => {
                 e.stopPropagation();
+                btn.disabled = true;
                 const userId = btn.dataset.connect;
                 btn.textContent = '⏳ Sending...';
                 btn.classList.remove('connect');
@@ -681,7 +697,10 @@ const SocioManager = (() => {
     // ─── TAB: PARTNERS ───────────────────────────
     async function renderPartners(el, query) {
         if (socioProfile) {
-            connections = await loadConnections(socioProfile.user_id);
+            const [profiles, links] = await Promise.all([loadAllProfiles(), loadConnections(socioProfile.user_id)]);
+            if (!el.isConnected) return;
+            allProfiles = profiles;
+            connections = links;
         }
 
         const acceptedConns = connections.filter(c => c.status === 'accepted');
@@ -692,7 +711,8 @@ const SocioManager = (() => {
             c.from_user === (socioProfile ? socioProfile.user_id : '') ? c.to_user : c.from_user
         );
 
-        const partnerProfiles = allProfiles.filter(p => partnerIds.includes(p.user_id));
+        const matchesSearch = p => [p.display_name, p.college, ...(p.interests || [])].join(' ').toLowerCase().includes(query.toLowerCase());
+        const partnerProfiles = allProfiles.filter(p => partnerIds.includes(p.user_id) && matchesSearch(p));
 
         let html = '';
 
@@ -741,7 +761,9 @@ const SocioManager = (() => {
             html += '</div>';
         }
 
-        if (acceptedConns.length === 0 && pendingConns.length === 0) {
+        if (!html && query) {
+            html = '<div class="socio-empty">No matching partners.</div>';
+        } else if (!html) {
             html = `
                 <div class="socio-empty">
                     <div class="socio-empty-icon">🤝</div>
@@ -759,6 +781,7 @@ const SocioManager = (() => {
                 btn.textContent = '✓ Accepted!';
                 btn.style.background = 'rgba(34,197,94,0.2)';
                 btn.style.color = '#34714e';
+                btn.disabled = true;
                 await acceptConnection(btn.dataset.accept);
                 setTimeout(() => renderTabContent(), 500);
             });
@@ -793,13 +816,13 @@ const SocioManager = (() => {
         el.innerHTML = `
             <div class="socio-section-title"> Community Notes</div>
             <div class="socio-notes-grid">
-                ${filtered.map(n => `
-                    <div class="socio-note-card" data-note="${n.id}">
+                ${filtered.map((n, index) => `
+                    <button type="button" class="socio-note-card" data-note="${index}">
                         <div class="socio-note-icon">${topicIcons[n.topic] || '📄'}</div>
-                        <div class="socio-note-title">${n.title}</div>
+                        <div class="socio-note-title">${escapeHtml(n.title)}</div>
                         <div class="socio-note-author">by ${escapeHtml(n.author_name || 'Anonymous')}${String(n.user_id).startsWith('demo') ? ' · Demo' : ''}</div>
-                        <div class="socio-note-likes">${n.likes || 0} likes</div>
-                    </div>
+                        <div class="socio-note-likes">${Number(n.likes) || 0} likes</div>
+                    </button>
                 `).join('')}
             </div>
             ${socioProfile ? `
@@ -807,8 +830,13 @@ const SocioManager = (() => {
             ` : ''}
         `;
 
-        // Wire share note button
-        const shareBtn = document.getElementById('socio-share-note-btn');
+        el.querySelectorAll('[data-note]').forEach(button => {
+            button.onclick = () => {
+                const note = filtered[Number(button.dataset.note)];
+                AppUI.dialog(note.title, note.content);
+            };
+        });
+        const shareBtn = el.querySelector('#socio-share-note-btn');
         if (shareBtn) {
             shareBtn.addEventListener('click', () => showShareNoteModal());
         }
@@ -859,6 +887,7 @@ const SocioManager = (() => {
 
             if (!title || !content) { AppUI.notify('Please fill in title and content'); return; }
 
+            modal.querySelector('#share-note-save').disabled = true;
             const newNote = {
                 id: 'n_' + Date.now().toString(36),
                 title, topic, content, likes: 1,
@@ -1000,9 +1029,8 @@ const SocioManager = (() => {
 
     // ─── CHAT ────────────────────────────────────
     function openChat(partner) {
+        closeChat();
         chatPartner = partner;
-        const existing = document.getElementById('socio-chat-el');
-        if (existing) existing.remove();
 
         const overlay = document.createElement('div');
         overlay.id = 'socio-chat-el';
@@ -1052,7 +1080,10 @@ const SocioManager = (() => {
 
     async function refreshChat() {
         if (!chatPartner) return;
-        chatMessages = await loadChatMessages(chatPartner.user_id);
+        const overlay = document.getElementById('socio-chat-el');
+        const messages = await loadChatMessages(chatPartner.user_id);
+        if (!overlay?.isConnected) return;
+        chatMessages = messages;
         renderChatMessages();
     }
 
