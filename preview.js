@@ -1138,6 +1138,75 @@ const PreviewApp = (() => {
         renderTopics();
     }
 
+    // Only advertise the offer after the payment service confirms its price.
+    const PASS_REGULAR_AMOUNT = 149900;
+    const PASS_OFFER_AMOUNT = 29980;
+    const PASS_OFFER_END = Date.parse('2026-12-24T00:00:00+05:30');
+    let passQuote = null;
+    let passQuoteUser = null;
+    let passQuoteRequest = null;
+    let passQuoteChecked = 0;
+    let passOfferTimer = null;
+
+    function currentPassAmount() {
+        return passQuote?.amount === PASS_OFFER_AMOUNT &&
+            Date.now() < PASS_OFFER_END ? PASS_OFFER_AMOUNT : PASS_REGULAR_AMOUNT;
+    }
+    function formatPassAmount(amount) {
+        return '₹' + (amount / 100).toLocaleString('en-IN', {
+            minimumFractionDigits: amount % 100 ? 2 : 0, maximumFractionDigits: 2
+        });
+    }
+    function syncPassOffer() {
+        const user = typeof AuthManager !== 'undefined' ? AuthManager.getCurrentUserSync() : null;
+        const amount = currentPassAmount();
+        const active = !!user && !hasFullAccess(user) && amount === PASS_OFFER_AMOUNT;
+        document.getElementById('app-nav-access')?.classList.toggle('math-day-glow', active);
+        for (const id of ['math-day-nav-badge', 'math-day-nav-caption', 'math-day-price-promo']) {
+            const el = document.getElementById(id);
+            if (el) el.hidden = !active;
+        }
+        const price = document.getElementById('pass-price');
+        if (price) price.textContent = formatPassAmount(amount);
+        const pay = document.getElementById('paywall-upgrade-btn');
+        if (pay && !checkoutBusy && user) {
+            const pending = UserStorage.read('laqtum_pending_payment', null);
+            pay.dataset.amount = String(amount);
+            pay.disabled = !pending && !passQuote;
+            pay.textContent = pending ? 'Retry verification' : passQuote ? 'Pay ' + formatPassAmount(amount) : 'Checking price…';
+        }
+    }
+    function refreshPassOffer(force = false) {
+        const user = typeof AuthManager !== 'undefined' ? AuthManager.getCurrentUserSync() : null;
+        if (passQuoteUser !== user?.id) {
+            passQuote = null; passQuoteUser = user?.id; passQuoteChecked = 0; passQuoteRequest = null;
+        }
+        syncPassOffer();
+        if (!user || hasFullAccess(user) || passQuoteRequest ||
+            (!force && passQuote && Date.now() - passQuoteChecked < 30000)) return;
+        const userId = user.id;
+        const request = SecureAPI.call('payments', { action: 'quote' })
+            .then(quote => {
+                if (![PASS_REGULAR_AMOUNT, PASS_OFFER_AMOUNT].includes(quote?.amount)) throw new Error('Invalid price');
+                if (quote.amount === PASS_OFFER_AMOUNT && Date.parse(quote.offerEndsAt) !== PASS_OFFER_END) throw new Error('Invalid offer expiry');
+                return quote;
+            })
+            // Older payment deployments do not understand quote. Do not advertise an unconfirmed discount.
+            .catch(() => ({ amount: PASS_REGULAR_AMOUNT }))
+            .then(quote => {
+                if (passQuoteUser !== userId || passQuoteRequest !== request) return;
+                passQuote = quote;
+                passQuoteChecked = Date.now();
+                clearTimeout(passOfferTimer);
+                if (currentPassAmount() === PASS_OFFER_AMOUNT) {
+                    passOfferTimer = setTimeout(syncPassOffer, Math.max(0, PASS_OFFER_END - Date.now()));
+                }
+                syncPassOffer();
+            })
+            .finally(() => { if (passQuoteRequest === request) passQuoteRequest = null; });
+        passQuoteRequest = request;
+    }
+
     function wireAppBottomNav(activeId) {
         const homeBtn = document.getElementById('app-nav-home');
         const askBtn = document.getElementById('app-nav-ask');
@@ -1164,6 +1233,7 @@ const PreviewApp = (() => {
         });
         const learner = typeof AuthManager !== 'undefined' ? AuthManager.getCurrentUserSync() : null;
         const completed = allAptitudeTopics.filter(t => learner?.topicProgress?.[t.id]?.completed).length;
+        refreshPassOffer();
         const total = allAptitudeTopics.length;
         const progress = document.getElementById('rail-progress-bar');
         if (progress) { progress.max = total; progress.value = completed; }
@@ -1275,9 +1345,10 @@ const PreviewApp = (() => {
                     </div>
                     <div class="pricing-total">
                         ${full ? '<strong>Full access</strong><p>All topics unlocked</p>' : `
-                            <strong>₹1,499</strong>
+                            <div id="math-day-price-promo" class="math-day-price-promo" hidden><s>₹1,499</s> 80% OFF · National Mathematics Day<br>Ends 23 December 2026, 11:59 PM IST</div>
+                            <strong id="pass-price">${formatPassAmount(currentPassAmount())}</strong>
                             <p>One payment for six months</p>
-                            <button type="button" id="paywall-upgrade-btn">${pending ? 'Retry verification' : 'Pay ₹1,499'}</button>
+                            <button type="button" id="paywall-upgrade-btn">${pending ? 'Retry verification' : 'Checking price…'}</button>
                             <small>Razorpay checkout · No auto-renewal</small>`}
                         <p role="status" id="payment-status"></p>
                     </div>
@@ -1316,6 +1387,7 @@ const PreviewApp = (() => {
             if (pending) status.textContent = 'A payment is waiting for verification. Check its status before paying again.';
             pay.onclick = () => startCheckout(user, pay, status);
         }
+        syncPassOffer();
     }
 
     // ---------- Pattern Picker (replaces old topic picker) ----------
@@ -1813,7 +1885,7 @@ const PreviewApp = (() => {
         const restore = message => {
             checkoutBusy = false;
             button.disabled = false;
-            button.textContent = UserStorage.read(pendingKey, null) ? 'Retry verification' : 'Pay ₹1,499';
+            syncPassOffer();
             status.textContent = message;
         };
         async function verify(response) {
@@ -1842,9 +1914,10 @@ const PreviewApp = (() => {
         button.textContent = 'Opening checkout…';
         status.textContent = '';
         try {
-            const order = await SecureAPI.call('payments', { action: 'create' });
+            const expectedAmount = Number(button.dataset.amount);
+            const order = await SecureAPI.call('payments', { action: 'create', expectedAmount });
             const localTest = ['localhost', '127.0.0.1'].includes(location.hostname) && order.key?.startsWith('rzp_test_');
-            if (!order.orderId || order.amount !== 149900 || order.currency !== 'INR' || (!localTest && !order.key?.startsWith('rzp_live_'))) {
+            if (!order.orderId || order.amount !== expectedAmount || ![PASS_REGULAR_AMOUNT, PASS_OFFER_AMOUNT].includes(order.amount) || order.currency !== 'INR' || (!localTest && !order.key?.startsWith('rzp_live_'))) {
                 throw new Error('Invalid checkout configuration');
             }
             if (!button.isConnected || !sameUser()) return restore('');
@@ -1869,7 +1942,8 @@ const PreviewApp = (() => {
             });
             checkout.open();
         } catch {
-            restore('Checkout is unavailable. Please try again later. Your free topics are still available.');
+            refreshPassOffer(true);
+            restore('Checkout is unavailable or the price has changed. Check the current price and try again.');
         }
     }
 

@@ -1,6 +1,15 @@
 import { admin, json, remote, required, serve } from '../_shared/http.ts';
 
-const AMOUNT = 149900;
+const REGULAR_AMOUNT = 149900;
+const OFFER_AMOUNT = 29980;
+const OFFER_START = Date.parse('2026-12-22T00:00:00+05:30');
+const OFFER_END = Date.parse('2026-12-24T00:00:00+05:30');
+
+function priceAt(now = Date.now()) {
+  const active = now >= OFFER_START && now < OFFER_END;
+  return { amount: active ? OFFER_AMOUNT : REGULAR_AMOUNT,
+    offerEndsAt: active ? new Date(OFFER_END).toISOString() : null };
+}
 // Public merchant ID from the existing LaquTum checkout. Never embed the secret.
 const LIVE_KEY_ID = 'rzp_live_TbyTRoh7PHZNPf';
 function merchantKey() {
@@ -16,11 +25,17 @@ async function razor(path: string, options: RequestInit = {}) {
 }
 serve(async (req, user) => {
   const body = await req.json();
+  if (body.action === 'quote') return json(priceAt());
   if (body.action === 'create') {
-    const order = await razor('orders', { method: 'POST', body: JSON.stringify({ amount: AMOUNT, currency: 'INR',
+    const { amount } = priceAt();
+    // Never trust a client-supplied price or allow a changed quote to open checkout.
+    if (body.expectedAmount !== undefined && body.expectedAmount !== amount) {
+      return json({ error: 'The price has changed. Refresh pricing and try again.' }, 409);
+    }
+    const order = await razor('orders', { method: 'POST', body: JSON.stringify({ amount: amount, currency: 'INR',
       receipt: crypto.randomUUID(), notes: { user_id: user.id, product: 'placement_pass_6months' } }) });
-    await admin('payment_orders', { method: 'POST', body: JSON.stringify({ id: order.id, user_id: user.id, amount: AMOUNT }) });
-    return json({ orderId: order.id, key: merchantKey(), amount: AMOUNT, currency: 'INR' });
+    await admin('payment_orders', { method: 'POST', body: JSON.stringify({ id: order.id, user_id: user.id, amount: amount }) });
+    return json({ orderId: order.id, key: merchantKey(), amount: amount, currency: 'INR' });
   }
   if (body.action !== 'verify') return json({ error: 'Invalid action' }, 400);
   const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = body;
@@ -31,7 +46,7 @@ serve(async (req, user) => {
   const signatureBytes = Uint8Array.from(signature.match(/../g), (x: string) => parseInt(x, 16));
   if (!await crypto.subtle.verify('HMAC', key, signatureBytes, new TextEncoder().encode(orderId + '|' + paymentId))) throw new Error('Invalid signature');
   const payment = await razor('payments/' + paymentId);
-  if (payment.order_id !== orderId || payment.status !== 'captured' || payment.amount !== AMOUNT || payment.currency !== 'INR' || payment.amount_refunded > 0) throw new Error('Payment is not captured');
+  if (payment.order_id !== orderId || payment.status !== 'captured' || ![REGULAR_AMOUNT, OFFER_AMOUNT].includes(orders[0].amount) || payment.amount !== orders[0].amount || payment.currency !== 'INR' || payment.amount_refunded > 0) throw new Error('Payment is not captured');
   // Atomic and idempotent: a repeated callback never extends the expiry.
   await admin('rpc/fulfill_placement_pass', { method: 'POST', body: JSON.stringify({ order_ref: orderId, payment_ref: paymentId, learner: user.id }) });
   return json({ verified: true });

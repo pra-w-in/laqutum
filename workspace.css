@@ -61,3 +61,26 @@
     .app-bottom-nav-item { min-width: 0; padding-inline: 0; font-size: 10px; }
     .app-nav-text { white-space: normal; }
 }
+
+/* National Mathematics Day, 22–23 December 2026 (IST). */
+#app-nav-access.math-day-glow {
+    position: relative; flex-wrap: wrap; gap: 6px 12px;
+    color: #78350f; background: linear-gradient(135deg,#fff8d5,#fff0b1);
+    border: 1px solid #e8b548; box-shadow: 0 0 14px rgba(234,179,8,.44);
+    animation: math-day-glow 2.5s ease-in-out infinite alternate;
+}
+#app-nav-access.math-day-glow:hover:not(:disabled),
+#app-nav-access.math-day-glow.active { color:#713f12; background:#ffedb0; }
+.math-day-nav-badge { margin-left:6px; display:inline-block; background:#78350f; color:#fff;
+    border-radius:5px; padding:3px 5px; font-size:10px; font-weight:800; white-space:nowrap; }
+.math-day-nav-caption { flex-basis:100%; font-size:11px; font-weight:650; white-space:normal; line-height:1.4; }
+.math-day-nav-badge[hidden], .math-day-nav-caption[hidden], .math-day-price-promo[hidden] {display:none;}
+.math-day-price-promo { color:#78350f; font-size:13px; font-weight:700; margin-bottom:6px; }
+.math-day-price-promo s {font-weight:500; color:#666; margin-right:6px;}
+@keyframes math-day-glow {to {box-shadow:0 0 22px rgba(234,179,8,.7);}}
+@media (prefers-reduced-motion: reduce) {#app-nav-access.math-day-glow {animation:none;}}
+@media(max-width:760px) {
+    #app-nav-access.math-day-glow {flex-wrap:nowrap; gap:2px; padding:4px 1px;}
+    .math-day-nav-badge {display:block; margin:2px 0 0; padding:2px 4px; font-size:9px;}
+    .math-day-nav-caption {display:none;}
+}

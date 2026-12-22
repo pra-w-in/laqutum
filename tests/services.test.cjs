@@ -6,19 +6,21 @@ const path = require('node:path');
 
 test('payment service verifies ownership, signatures, captured amount and rejects unauthenticated requests', async () => {
  const originalFetch = global.fetch;
- let handler; let fulfilled = 0; let amount = 149900; let owner = true; let status = 'captured';
+ let handler; let fulfilled = 0; let amount = 149900; let orderAmount = 149900; let expectedCreate = 149900; let owner = true; let status = 'captured';
+ const originalNow = Date.now;
+ Date.now = () => Date.parse('2026-12-21T18:29:59.999Z');
  const secrets = { SUPABASE_URL: 'https://db.test', SUPABASE_ANON_KEY: 'public-test', SUPABASE_SERVICE_ROLE_KEY: 'server-test', RAZORPAY_KEY_ID: 'rzp_test_example', RAZORPAY_KEY_SECRET: 'test-secret' };
  global.Deno = { env: { get: k => secrets[k] }, serve: fn => { handler = fn; } };
  global.fetch = async (url, opts) => {
   if (url.endsWith('/auth/v1/user')) return Response.json({ id: 'learner-1' });
-  if (url.includes('/payment_orders?')) return Response.json(owner ? [{ id: 'order_123' }] : []);
+  if (url.includes('/payment_orders?')) return Response.json(owner ? [{ id: 'order_123', amount: orderAmount }] : []);
   if (url.endsWith('/payments/pay_123')) return Response.json({ order_id: 'order_123', status, amount, currency: 'INR', amount_refunded: 0 });
   if (url.endsWith('/rpc/fulfill_placement_pass')) { fulfilled++; return Response.json(null); }
   if (url.endsWith('/orders')) {
-   const body = JSON.parse(opts.body); assert.equal(body.amount, 149900); assert.equal(body.notes.user_id, 'learner-1');
+   const body = JSON.parse(opts.body); assert.equal(body.amount, expectedCreate); assert.equal(body.notes.user_id, 'learner-1');
    return Response.json({ id: 'order_123' });
   }
-  if (url.endsWith('/payment_orders')) return Response.json(null);
+  if (url.endsWith('/payment_orders')) { assert.equal(JSON.parse(opts.body).amount, expectedCreate); return Response.json(null); }
   throw new Error('Unexpected URL: ' + url);
  };
  try {
@@ -34,7 +36,26 @@ test('payment service verifies ownership, signatures, captured amount and reject
   assert.equal((await handler(request())).status, 200); assert.equal(fulfilled, 1);
   const order = await (await handler(request({ action: 'create', amount: 1 }))).json();
   assert.equal(order.amount, 149900);
- } finally { global.fetch = originalFetch; delete global.Deno; }
+  assert.equal((await (await handler(request({ action: 'quote' }))).json()).amount, 149900);
+  Date.now = () => Date.parse('2026-12-21T18:30:00Z');
+  const quote = await (await handler(request({ action: 'quote' }))).json();
+  assert.equal(quote.amount, 29980);
+  assert.equal(quote.offerEndsAt, '2026-12-23T18:30:00.000Z');
+  assert.equal((await handler(request({ action: 'create', expectedAmount: 149900 }))).status, 409);
+  expectedCreate = 29980;
+  assert.equal((await (await handler(request({ action: 'create', expectedAmount: 29980, amount: 1 }))).json()).amount, 29980);
+  Date.now = () => Date.parse('2026-12-23T18:29:59.999Z');
+  assert.equal((await (await handler(request({ action: 'quote' }))).json()).amount, 29980);
+  Date.now = () => Date.parse('2026-12-23T18:30:00Z');
+  assert.equal((await (await handler(request({ action: 'quote' }))).json()).amount, 149900);
+  assert.equal((await handler(request({ action: 'create', expectedAmount: 29980 }))).status, 409);
+  // Orders created in the sale remain verifiable after expiry at their original amount.
+  orderAmount = 29980; amount = 149900;
+  assert.equal((await handler(request())).status, 400);
+  amount = 29980;
+  assert.equal((await handler(request())).status, 200);
+  assert.equal(fulfilled, 2);
+ } finally { Date.now = originalNow; global.fetch = originalFetch; delete global.Deno; }
 });
 
 test('mentor keeps the framework server-side and rejects invalid input and exhausted quotas', async () => {
