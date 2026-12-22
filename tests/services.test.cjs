@@ -15,12 +15,12 @@ test('payment service verifies ownership, signatures, captured amount and reject
   if (url.endsWith('/auth/v1/user')) return Response.json({ id: 'learner-1' });
   if (url.includes('/payment_orders?')) return Response.json(owner ? [{ id: 'order_123', amount: orderAmount }] : []);
   if (url.endsWith('/payments/pay_123')) return Response.json({ order_id: 'order_123', status, amount, currency: 'INR', amount_refunded: 0 });
-  if (url.endsWith('/rpc/fulfill_placement_pass')) { fulfilled++; return Response.json(null); }
+  if (url.endsWith('/rpc/fulfill_placement_pass')) { fulfilled++; return new Response(null, { status: 204 }); }
   if (url.endsWith('/orders')) {
    const body = JSON.parse(opts.body); assert.equal(body.amount, expectedCreate); assert.equal(body.notes.user_id, 'learner-1');
    return Response.json({ id: 'order_123' });
   }
-  if (url.endsWith('/payment_orders')) { assert.equal(JSON.parse(opts.body).amount, expectedCreate); return Response.json(null); }
+  if (url.endsWith('/payment_orders')) { assert.equal(JSON.parse(opts.body).amount, expectedCreate); return new Response(null, { status: 201 }); }
   throw new Error('Unexpected URL: ' + url);
  };
  try {

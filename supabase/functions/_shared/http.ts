@@ -14,7 +14,8 @@ export function required(name: string) {
 export async function remote(url: string, options: RequestInit = {}) {
   const response = await fetch(url, { ...options, signal: AbortSignal.timeout(25000) });
   if (!response.ok) throw new Error('Upstream service request failed.');
-  return response.status === 204 ? null : response.json();
+  const text = await response.text();
+  return text.trim() ? JSON.parse(text) : null;
 }
 export async function userFor(req: Request) {
   const authorization = req.headers.get('authorization') || '';
